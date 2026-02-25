@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:farmpro_mobile/src/core/auth/permissions.dart';
 import 'package:farmpro_mobile/src/features/auth/state/auth_controller.dart';
+import 'package:farmpro_mobile/src/features/auth/ui/onboarding_screen.dart';
 import 'package:farmpro_mobile/src/features/auth/ui/login_screen.dart';
 import 'package:farmpro_mobile/src/features/auth/ui/register_screen.dart';
 import 'package:farmpro_mobile/src/features/animals/ui/animals_screen.dart';
@@ -44,8 +45,9 @@ final appRouterProvider = Provider<GoRouter>((ref) {
   }
 
   return GoRouter(
-    initialLocation: '/dashboard',
+    initialLocation: '/onboarding',
     routes: <GoRoute>[
+      route('/onboarding', const OnboardingScreen()),
       route('/login', const LoginScreen()),
       route('/register', const RegisterScreen()),
       route('/dashboard', const DashboardScreen()),
@@ -64,9 +66,10 @@ final appRouterProvider = Provider<GoRouter>((ref) {
       if (!authState.ready) return null;
       final loggedIn = authState.isAuthenticated;
       final onAuthRoute = state.matchedLocation == '/login' ||
-          state.matchedLocation == '/register';
+          state.matchedLocation == '/register' ||
+          state.matchedLocation == '/onboarding';
 
-      if (!loggedIn && !onAuthRoute) return '/login';
+      if (!loggedIn && !onAuthRoute) return '/onboarding';
       if (loggedIn && onAuthRoute) return '/dashboard';
       if (loggedIn) {
         final role = authState.user?.role ?? '';

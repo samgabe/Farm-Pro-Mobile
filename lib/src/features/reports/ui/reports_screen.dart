@@ -1,6 +1,9 @@
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
+import 'dart:io';
 import 'package:farmpro_mobile/src/core/auth/permissions.dart';
 import 'package:farmpro_mobile/src/core/network/api_client.dart';
 import 'package:farmpro_mobile/src/core/theme/app_theme.dart';
@@ -17,7 +20,9 @@ class ReportsScreen extends ConsumerStatefulWidget {
 class _ReportsScreenState extends ConsumerState<ReportsScreen> {
   bool _loading = true;
   bool _saving = false;
+  bool _downloading = false;
   String? _error;
+  String? _downloadingReportId;
   Map<String, dynamic> _stats = const {};
   List<Map<String, dynamic>> _reports = const [];
   List<Map<String, dynamic>> _receipts = const [];
@@ -151,6 +156,274 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
       setState(() => _error = _errorFromDio(e));
     } finally {
       if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _downloadReport(String reportId, String fileName, String format) async {
+    final token = ref.read(authControllerProvider).token;
+    if (token == null || token.isEmpty) return;
+
+    setState(() {
+      _downloading = true;
+      _downloadingReportId = reportId;
+      _error = null;
+    });
+
+    try {
+      final dio = ref.read(dioProvider);
+      
+      // Use the correct endpoint that exists in the backend
+      final response = await dio.get(
+        '/api/reports/$reportId/download',
+        options: Options(
+          headers: {'Authorization': 'Bearer $token'},
+          responseType: ResponseType.bytes,
+          validateStatus: (status) => status != null && status < 500, // Don't throw for 4xx errors
+        ),
+      );
+
+      if (response.statusCode != 200) {
+        throw Exception('Failed to download report. Status: ${response.statusCode}');
+      }
+
+      // Get the downloads directory
+      final directory = await getDownloadsDirectory();
+      if (directory == null) {
+        throw Exception('Could not access downloads directory');
+      }
+
+      // Create the file with correct extension based on format
+      final fileExtension = _getFileExtensionFromFormat(format);
+      final fullFileName = '$fileName.$fileExtension';
+      final filePath = '${directory.path}/$fullFileName';
+      final file = await File(filePath).writeAsBytes(response.data);
+
+      // Show success message with open option
+      if (mounted) {
+        _showDownloadSuccessDialog(file, fileName);
+      }
+    } on DioException catch (e) {
+      String errorMessage = 'Download failed';
+      if (e.response?.statusCode == 404) {
+        errorMessage = 'Report not found or may have been deleted.';
+      } else if (e.response?.statusCode == 403) {
+        errorMessage = 'You don\'t have permission to download this report.';
+      } else if (e.response?.statusCode == 401) {
+        errorMessage = 'Session expired. Please login again.';
+      } else if (e.response?.statusCode == 400) {
+        errorMessage = 'Invalid report ID.';
+      } else {
+        errorMessage = e.message ?? 'Download failed';
+      }
+      setState(() => _error = errorMessage);
+    } catch (e) {
+      setState(() => _error = 'Download failed: ${e.toString()}');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _downloading = false;
+          _downloadingReportId = null;
+        });
+      }
+    }
+  }
+
+  void _showDownloadSuccessDialog(File file, String fileName) {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Row(
+          children: [
+            Icon(
+              Icons.check_circle,
+              color: AppTheme.green,
+              size: 24,
+            ),
+            const SizedBox(width: 8),
+            const Text('Download Complete'),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Report downloaded successfully!'),
+            const SizedBox(height: 8),
+            Text(
+              'File: ${file.path}',
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              'Tap "Open File" to view or share the report.',
+              style: TextStyle(fontSize: 12),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Close'),
+          ),
+          FilledButton.icon(
+            onPressed: () {
+              Navigator.of(context).pop();
+              _openFile(file);
+            },
+            icon: const Icon(Icons.open_in_new, size: 18),
+            label: const Text('Open File'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _openFile(File file) async {
+    try {
+      // Check if file exists
+      if (!await file.exists()) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('File not found'),
+              backgroundColor: AppTheme.danger,
+            ),
+          );
+        }
+        return;
+      }
+
+      // Get file extension for MIME type
+      final fileName = file.path.toLowerCase();
+      String mimeType;
+      
+      if (fileName.endsWith('.pdf')) {
+        mimeType = 'application/pdf';
+      } else if (fileName.endsWith('.csv')) {
+        mimeType = 'text/csv';
+      } else if (fileName.endsWith('.json')) {
+        mimeType = 'application/json';
+      } else {
+        mimeType = 'application/octet-stream';
+      }
+
+      // Use share_plus to open the file securely
+      final result = await Share.shareXFiles(
+        [XFile(file.path, mimeType: mimeType)],
+        subject: 'FarmPro Report',
+        sharePositionOrigin: Rect.zero,
+      );
+
+      // Check if user actually opened the file or just dismissed the share sheet
+      if (result.status == ShareResultStatus.success) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('File opened successfully'),
+              backgroundColor: AppTheme.green,
+              duration: Duration(seconds: 2),
+            ),
+          );
+        }
+      }
+    } catch (e) {
+      // Fallback: show file location if sharing fails
+      if (mounted) {
+        _showFileLocationDialog(file);
+      }
+    }
+  }
+
+  void _showFileLocationDialog(File file) {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('File Location'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Your report has been saved to:'),
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: AppTheme.bg,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: AppTheme.border),
+              ),
+              child: Text(
+                file.path,
+                style: const TextStyle(
+                  fontFamily: 'monospace',
+                  fontSize: 12,
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              'You can open this file manually using a file manager app.',
+              style: TextStyle(fontSize: 12),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  String _getFileExtensionFromFormat(String format) {
+    switch (format.toLowerCase()) {
+      case 'pdf':
+        return 'pdf';
+      case 'csv':
+        return 'csv';
+      case 'json':
+        return 'json';
+      default:
+        return 'json'; // Default to JSON as backend does
+    }
+  }
+
+  String _getFileExtension(String fileName) {
+    final lowerFileName = fileName.toLowerCase();
+    if (lowerFileName.contains('pdf')) return 'pdf';
+    if (lowerFileName.contains('csv')) return 'csv';
+    if (lowerFileName.contains('json')) return 'json';
+    return 'pdf'; // Default to PDF
+  }
+
+  IconData _getFormatIcon(String format) {
+    switch (format.toLowerCase()) {
+      case 'pdf':
+        return Icons.picture_as_pdf;
+      case 'csv':
+        return Icons.table_chart;
+      case 'json':
+        return Icons.code;
+      default:
+        return Icons.description;
+    }
+  }
+
+  Color _getFormatColor(String format) {
+    switch (format.toLowerCase()) {
+      case 'pdf':
+        return Colors.red;
+      case 'csv':
+        return Colors.green;
+      case 'json':
+        return Colors.blue;
+      default:
+        return Colors.grey;
     }
   }
 
@@ -298,14 +571,69 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
                   if (_error != null)
                     Text(_error!,
                         style: const TextStyle(color: AppTheme.danger)),
-                  ..._reports.map((row) => Card(
+                  ..._reports.map((row) {
+                    final reportId = '${row['id'] ?? ''}';
+                    final title = (row['title'] ?? '').toString();
+                    final subtitle = '${row['generated'] ?? '-'} • ${row['detail'] ?? ''}';
+                    final format = (row['format'] ?? '').toString();
+                    final isDownloading = _downloadingReportId == reportId;
+                    
+                    return Card(
+                      child: InkWell(
+                        onTap: isDownloading 
+                            ? null 
+                            : () => _downloadReport(reportId, title, format),
+                        borderRadius: BorderRadius.circular(12),
                         child: ListTile(
-                          title: Text((row['title'] ?? '').toString()),
-                          subtitle: Text(
-                              '${row['generated'] ?? '-'} • ${row['detail'] ?? ''}'),
-                          trailing: Text((row['format'] ?? '').toString()),
+                          leading: CircleAvatar(
+                            backgroundColor: AppTheme.green.withValues(alpha: 0.1),
+                            child: Icon(
+                              _getFormatIcon(format),
+                              color: AppTheme.green,
+                              size: 20,
+                            ),
+                          ),
+                          title: Text(title),
+                          subtitle: Text(subtitle),
+                          trailing: isDownloading
+                              ? const SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                        vertical: 4,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: _getFormatColor(format),
+                                        borderRadius: BorderRadius.circular(8),
+                                      ),
+                                      child: Text(
+                                        format,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Icon(
+                                      Icons.download,
+                                      color: AppTheme.green,
+                                      size: 20,
+                                    ),
+                                  ],
+                                ),
                         ),
-                      )),
+                      ),
+                    );
+                  }),
                   const SizedBox(height: 10),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.end,
